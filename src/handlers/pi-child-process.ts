@@ -36,6 +36,7 @@ export interface ChildPiModel {
 export function resolveChildPiModel(
   model: { provider?: string; id?: string } | undefined,
 ): ChildPiModel | undefined {
+  if (model?.provider?.toLowerCase() === "antigravity-acp") return undefined;
   return model?.provider && model.id
     ? { provider: model.provider, id: model.id }
     : undefined;

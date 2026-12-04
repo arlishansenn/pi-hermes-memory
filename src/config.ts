@@ -11,6 +11,7 @@ import {
   DEFAULT_NUDGE_TOOL_CALLS,
   DEFAULT_REVIEW_RECENT_MESSAGES,
   DEFAULT_FLUSH_RECENT_MESSAGES,
+  DEFAULT_REVIEW_PROMPT_BUDGET_BYTES,
   DEFAULT_CONSOLIDATION_CHUNKING,
   DEFAULT_CONSOLIDATION_CHUNK_CHARS,
   DEFAULT_CONSOLIDATION_TIMEOUT_MS,
@@ -53,6 +54,7 @@ const DEFAULT_CONFIG: MemoryConfig = {
   projectCharLimit: DEFAULT_PROJECT_CHAR_LIMIT,
   nudgeInterval: DEFAULT_NUDGE_INTERVAL,
   reviewRecentMessages: DEFAULT_REVIEW_RECENT_MESSAGES,
+  reviewPromptBudgetBytes: DEFAULT_REVIEW_PROMPT_BUDGET_BYTES,
   reviewEnabled: true,
   reviewTransport: "direct",
   flushOnCompact: true,
@@ -114,6 +116,7 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH): MemoryConfig {
       if (typeof parsed.userCharLimit === "number") config.userCharLimit = parsed.userCharLimit;
       if (typeof parsed.nudgeInterval === "number") config.nudgeInterval = parsed.nudgeInterval;
       if (isNonNegativeNumber(parsed.reviewRecentMessages)) config.reviewRecentMessages = parsed.reviewRecentMessages;
+      if (isNonNegativeNumber(parsed.reviewPromptBudgetBytes) && parsed.reviewPromptBudgetBytes > 0) config.reviewPromptBudgetBytes = parsed.reviewPromptBudgetBytes;
       if (typeof parsed.reviewEnabled === "boolean") config.reviewEnabled = parsed.reviewEnabled;
       if (isReviewTransport(parsed.reviewTransport)) config.reviewTransport = parsed.reviewTransport;
       if (typeof parsed.flushOnCompact === "boolean") config.flushOnCompact = parsed.flushOnCompact;

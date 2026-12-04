@@ -93,11 +93,17 @@ function normalizedModelOverride(config: ReviewLlmConfig): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
+function isStatefulAgenticModelRef(reference: string | undefined): boolean {
+  if (!reference) return false;
+  const normalized = reference.trim().toLowerCase();
+  return normalized === "antigravity-acp" || normalized.startsWith("antigravity-acp/");
+}
+
 function collectFallbackOverrides(config: ReviewLlmConfig): string[] {
   const out: string[] = [];
   for (const raw of config.llmFallbackModels ?? []) {
     const t = raw.trim();
-    if (t) out.push(t);
+    if (t && !isStatefulAgenticModelRef(t)) out.push(t);
   }
   return out;
 }
@@ -146,6 +152,30 @@ function matchesHost(baseUrl: string | undefined, expectedHost: string): boolean
   } catch {
     return false;
   }
+}
+
+function disableGlmReasoningPayload(model: Model<Api>, payload: unknown): unknown {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+  const record = payload as Record<string, unknown>;
+  const compat = (model as { compat?: { thinkingFormat?: string } }).compat;
+  const isDirectZai = compat?.thinkingFormat === "zai"
+    || model.provider.toLowerCase() === "zai"
+    || matchesHost(model.baseUrl, "open.bigmodel.cn")
+    || matchesHost(model.baseUrl, "api.z.ai");
+  if (isDirectZai) {
+    if (record.thinking !== undefined) return undefined;
+    const disabled = { type: "disabled" };
+    record.thinking = disabled;
+    return { ...record, thinking: disabled };
+  }
+  if (!/\bglm(?:[-_0-9a-z.]*)\b/i.test(model.id)) return undefined;
+  const existingExtra = record.extra_body && typeof record.extra_body === "object" && !Array.isArray(record.extra_body)
+    ? (record.extra_body as Record<string, unknown>)
+    : {};
+  if (existingExtra.thinking !== undefined) return undefined;
+  const nextExtra = { ...existingExtra, thinking: { type: "disabled" } };
+  record.extra_body = nextExtra;
+  return { ...record, extra_body: nextExtra };
 }
 
 /** A missing session id degrades to the pre-#250 behaviour: the attempt still
@@ -202,6 +232,9 @@ export function buildDirectReviewCompletionOptions(
   };
   if (model.reasoning && thinking && thinking !== "off") {
     options.reasoning = thinking;
+  } else if (model.api === "openai-completions" && model.reasoning && (!thinking || thinking === "off")) {
+    (options as SimpleStreamOptions & { onPayload?: (payload: unknown) => unknown }).onPayload =
+      (payload: unknown) => disableGlmReasoningPayload(model, payload);
   }
   return options;
 }
@@ -232,8 +265,11 @@ export function resolveReviewModels(
     const m = findExactModelReferenceMatch(ref, all);
     if (m) resolved.push(m);
   }
-  // If none of the chain resolved, fall back to active model so we still try something
-  if (resolved.length === 0 && ctxModel) resolved.push(ctxModel);
+  // If none of the chain resolved, fall back to active model unless it is a
+  // stateful agentic provider (e.g. antigravity-acp) that was intentionally overridden.
+  if (resolved.length === 0 && ctxModel && !isStatefulAgenticModelRef(ctxModel.provider)) {
+    resolved.push(ctxModel);
+  }
   return resolved;
 }
 
@@ -794,8 +830,18 @@ export async function runDirectMemoryCompletion(
   // provider/auth/transport failures; parse errors are prompt-specific so we
   // still try the next model as it may have better instruction following.
   let lastResult: DirectReviewResult | undefined;
+  const failures: string[] = [];
   for (let mi = 0; mi < models.length; mi++) {
     const model = models[mi]!;
+    const recordFailure = (result: DirectReviewResult, detail?: string): DirectReviewResult => {
+      failures.push(
+        detail
+          ? `${model.provider}/${model.id}: ${result.fallbackReason}: ${detail}`
+          : `${model.provider}/${model.id}: ${result.fallbackReason}`,
+      );
+      if (failures.length === 1 && detail === undefined) return result;
+      return { ...result, error: failures.join(" | ") };
+    };
     // A caller abort (user cancel, shutdown bound) ends the whole chain: the
     // next iteration's listener would never fire for an already-aborted
     // signal, so continuing would burn a full timeout per remaining model.
@@ -803,12 +849,10 @@ export async function runDirectMemoryCompletion(
     const auth = await resolveRequestAuth(ctx.modelRegistry, model);
     if (options.signal?.aborted) return aborted();
     if (!auth.ok || !hasRequestAuth(ctx.modelRegistry, model, auth)) {
-      lastResult = {
-        ok: false,
-        appliedCount: 0,
-        fallbackReason: "no_auth",
-        error: auth.ok ? `No request authentication for ${model.provider}` : auth.error,
-      };
+      lastResult = recordFailure(
+        { ok: false, appliedCount: 0, fallbackReason: "no_auth" },
+        (auth.ok ? `No request authentication for ${model.provider}` : auth.error) ?? "no auth",
+      );
       if (mi < models.length - 1) continue;
       return lastResult;
     }
@@ -875,7 +919,10 @@ export async function runDirectMemoryCompletion(
         return aborted();
       }
       if (response.stopReason === "aborted" || controller.signal.aborted) {
-        lastResult = { ok: false, appliedCount: 0, fallbackReason: "aborted" };
+        lastResult = recordFailure(
+          { ok: false, appliedCount: 0, fallbackReason: "provider_error" },
+          controller.signal.aborted ? `timed out after ${timeoutMs}ms` : "aborted by provider",
+        );
         if (mi < models.length - 1) { clearTimeout(timeout); continue; }
         return lastResult;
       }
@@ -926,12 +973,13 @@ export async function runDirectMemoryCompletion(
       // Truncated responses (stopReason "length") still fall through to
       // parse_error so the chain can retry them.
       if ((!text.trim() || unparsableThinking) && response.stopReason === "stop") {
+        failures.push(`${model.provider}/${model.id}: empty_response`);
         lastResult = { ok: true, appliedCount: 0, fallbackReason: "empty_response" };
         if (mi < models.length - 1) { clearTimeout(timeout); continue; }
         return lastResult;
       }
       if (operations === null) {
-        lastResult = { ok: false, appliedCount: 0, fallbackReason: "parse_error" };
+        lastResult = recordFailure({ ok: false, appliedCount: 0, fallbackReason: "parse_error" });
         if (mi < models.length - 1) { clearTimeout(timeout); continue; }
         return lastResult;
       }
@@ -959,12 +1007,7 @@ export async function runDirectMemoryCompletion(
         return aborted();
       }
       if (applied.error) {
-        lastResult = {
-          ok: false,
-          appliedCount: 0,
-          fallbackReason: "provider_error",
-          error: applied.error,
-        };
+        lastResult = recordFailure({ ok: false, appliedCount: 0, fallbackReason: "provider_error" }, applied.error);
         if (mi < models.length - 1) { clearTimeout(timeout); continue; }
         return lastResult;
       }
@@ -975,16 +1018,12 @@ export async function runDirectMemoryCompletion(
         clearTimeout(timeout);
         return aborted();
       }
-      if (controller.signal.aborted) {
-        lastResult = { ok: false, appliedCount: 0, fallbackReason: "aborted" };
-      } else {
-        lastResult = {
-          ok: false,
-          appliedCount: 0,
-          fallbackReason: "provider_error",
-          error: withHostUpgradeHint(err instanceof Error ? err.message : String(err), hostCanStream),
-        };
-      }
+      lastResult = recordFailure(
+        { ok: false, appliedCount: 0, fallbackReason: "provider_error" },
+        controller.signal.aborted
+          ? `timed out after ${timeoutMs}ms`
+          : withHostUpgradeHint(err instanceof Error ? err.message : String(err), hostCanStream),
+      );
       if (mi < models.length - 1) { clearTimeout(timeout); continue; }
       return lastResult!;
     } finally {

@@ -18,13 +18,15 @@ import {
   CORRECTION_WEAK_PATTERNS,
   CORRECTION_NEGATIVE_PATTERNS,
   CORRECTION_DIRECTIVE_WORDS,
+  DEFAULT_REVIEW_PROMPT_BUDGET_BYTES,
   DIRECT_CORRECTION_SYSTEM_PROMPT,
-  ENTRY_DELIMITER,
 } from "../constants.js";
 import type { MemoryConfig } from "../types.js";
 import type { EnsureMemoryReady } from "../memory-initialization.js";
 import { getMessageText } from "../types.js";
 import { execChildPrompt, resolveChildPiModel } from "./pi-child-process.js";
+import { collectMessageParts } from "./message-parts.js";
+import { fitReviewPromptInput, promptBytes } from "./review-prompt-budget.js";
 import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
 import { runDirectMemoryCompletion, usesDirectTransport } from "./review-memory-ops.js";
 
@@ -175,26 +177,27 @@ export function setupCorrectionDetector(
       }
       turnsSinceLastCorrection = 0;
       // Build conversation snapshot
-      const entries = ctx.sessionManager.getBranch();
-      const parts: string[] = [];
-
-      for (const entry of entries) {
-        if (entry.type !== "message") continue;
-        const msg = entry.message;
-        const text = getMessageText(msg);
-        if (!text) continue;
-        const prefix = msg.role === "user" ? "[USER]" : "[ASSISTANT]";
-        parts.push(`${prefix}: ${text}`);
-      }
-
       // Only include last few exchanges (correction context is recent)
-      const recentParts = parts.slice(-6);
+      const recentParts = collectMessageParts(ctx.sessionManager.getBranch(), 6);
 
       const activeProjectStore = resolveProjectStore(projectStore);
       const activeProjectName = resolveProjectName(projectName);
-      const currentMemory = store.getMemoryEntries().join(ENTRY_DELIMITER);
-      const currentUser = store.getUserEntries().join(ENTRY_DELIMITER);
-      const currentProject = activeProjectStore ? activeProjectStore.getMemoryEntries().join(ENTRY_DELIMITER) : null;
+      const routing = buildMemoryTargetRoutingGuidance(activeProjectStore !== null);
+      const correctionSystemPrompt = [DIRECT_CORRECTION_SYSTEM_PROMPT, "", routing].join("\n");
+      const fitted = fitReviewPromptInput(
+        recentParts,
+        {
+          memory: store.getMemoryEntries(),
+          user: store.getUserEntries(),
+          project: activeProjectStore ? activeProjectStore.getMemoryEntries() : null,
+          failures: typeof store.getAllFailureEntries === "function" ? store.getAllFailureEntries() : [],
+        },
+        config.reviewPromptBudgetBytes ?? DEFAULT_REVIEW_PROMPT_BUDGET_BYTES,
+        Math.max(promptBytes(correctionSystemPrompt), promptBytes(CORRECTION_SAVE_PROMPT, routing)) + promptBytes(correctionText) + 96,
+      );
+      const currentMemory = fitted.currentMemory;
+      const currentUser = fitted.currentUser;
+      const currentProject = fitted.currentProject;
 
       const promptBody = [
         "--- Current Memory ---",
@@ -212,13 +215,21 @@ export function setupCorrectionDetector(
         );
       }
 
+      if (fitted.currentFailures) {
+        promptBody.push(
+          "",
+          "--- Current Failure Memories ---",
+          fitted.currentFailures,
+        );
+      }
+
       promptBody.push(
         "",
         "--- User Correction to Save ---",
         correctionText,
         "",
         "--- Recent Conversation ---",
-        recentParts.join("\n\n"),
+        fitted.parts.join("\n\n"),
       );
 
       let savedViaLlm = false;
@@ -251,11 +262,7 @@ export function setupCorrectionDetector(
             store,
             activeProjectStore,
             {
-              systemPrompt: [
-                DIRECT_CORRECTION_SYSTEM_PROMPT,
-                "",
-                buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
-              ].join("\n"),
+              systemPrompt: correctionSystemPrompt,
               userPrompt: promptBody.join("\n"),
               config,
               timeoutMs: 30000,

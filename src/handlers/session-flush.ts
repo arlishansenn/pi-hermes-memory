@@ -30,14 +30,16 @@ import {
   buildMemoryTargetRoutingGuidance,
   DEFAULT_FLUSH_COMPACT_TIMEOUT_MS,
   DEFAULT_FLUSH_SHUTDOWN_TIMEOUT_MS,
+  DEFAULT_REVIEW_PROMPT_BUDGET_BYTES,
   DIRECT_FLUSH_SYSTEM_PROMPT,
-  ENTRY_DELIMITER,
   FLUSH_PROMPT,
 } from "../constants.js";
 import type { MemoryConfig } from "../types.js";
 import type { EnsureMemoryReady } from "../memory-initialization.js";
 import { measureLifecycle } from "../lifecycle-timing.js";
 import { collectMessageParts } from "./message-parts.js";
+import { fitReviewPromptInput, promptBytes } from "./review-prompt-budget.js";
+import type { ReviewPromptInput } from "./background-review.js";
 import { execChildPrompt, resolveChildPiModel } from "./pi-child-process.js";
 import { runDirectMemoryCompletion, usesDirectTransport } from "./review-memory-ops.js";
 import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
@@ -108,31 +110,35 @@ function notifyCompactFailure(
   }
 }
 
-function buildDirectFlushUserPrompt(
-  store: MemoryStore,
-  projectStore: MemoryStore | null,
-  parts: string[],
-): string {
+function buildDirectFlushUserPrompt(input: ReviewPromptInput): string {
   const sections = [
     "--- Current Memory ---",
-    store.getMemoryEntries().join(ENTRY_DELIMITER) || "(empty)",
+    input.currentMemory || "(empty)",
     "",
     "--- Current User Profile ---",
-    store.getUserEntries().join(ENTRY_DELIMITER) || "(empty)",
+    input.currentUser || "(empty)",
   ];
 
-  if (projectStore) {
+  if (input.currentProject !== null) {
     sections.push(
       "",
       "--- Current Project Memory ---",
-      projectStore.getMemoryEntries().join(ENTRY_DELIMITER) || "(empty)",
+      input.currentProject || "(empty)",
+    );
+  }
+
+  if (input.currentFailures) {
+    sections.push(
+      "",
+      "--- Current Failure Memories ---",
+      input.currentFailures,
     );
   }
 
   sections.push(
     "",
     "--- Conversation ---",
-    parts.join("\n\n"),
+    input.parts.join("\n\n"),
   );
 
   return sections.join("\n");
@@ -176,7 +182,7 @@ export function setupSessionFlush(
         return; // Context already stale
       }
 
-      const parts = collectMessageParts(entries, config.flushRecentMessages);
+      const allParts = collectMessageParts(entries, config.flushRecentMessages);
       try {
         await deps.ensureMemoryReady?.(ctx);
       } catch {
@@ -186,6 +192,21 @@ export function setupSessionFlush(
       const activeProjectName = resolveProjectName(projectName);
       if (signal?.aborted) return;
       if (timeoutMs <= 0) return; // explicit disable or degenerate config: silent
+
+      const routing = buildMemoryTargetRoutingGuidance(activeProjectStore !== null);
+      const systemPrompt = [DIRECT_FLUSH_SYSTEM_PROMPT, "", routing].join("\n");
+      const promptInput = fitReviewPromptInput(
+        allParts,
+        {
+          memory: store.getMemoryEntries(),
+          user: store.getUserEntries(),
+          project: activeProjectStore ? activeProjectStore.getMemoryEntries() : null,
+          failures: typeof store.getAllFailureEntries === "function" ? store.getAllFailureEntries() : [],
+        },
+        config.reviewPromptBudgetBytes ?? DEFAULT_REVIEW_PROMPT_BUDGET_BYTES,
+        Math.max(promptBytes(systemPrompt), promptBytes(FLUSH_PROMPT, routing)),
+      );
+      const parts = promptInput.parts;
 
       const started = now();
 
@@ -198,12 +219,8 @@ export function setupSessionFlush(
               store,
               activeProjectStore,
               {
-                systemPrompt: [
-                  DIRECT_FLUSH_SYSTEM_PROMPT,
-                  "",
-                  buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
-                ].join("\n"),
-                userPrompt: buildDirectFlushUserPrompt(store, activeProjectStore, parts),
+                systemPrompt,
+                userPrompt: buildDirectFlushUserPrompt(promptInput),
                 config,
                 timeoutMs,
                 signal: budget.signal,
