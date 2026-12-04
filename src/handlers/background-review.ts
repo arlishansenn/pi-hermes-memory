@@ -11,15 +11,17 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import {
   buildMemoryTargetRoutingGuidance,
   COMBINED_REVIEW_PROMPT,
+  DEFAULT_REVIEW_PROMPT_BUDGET_BYTES,
   DIRECT_REVIEW_SYSTEM_PROMPT,
 } from "../constants.js";
 import { MemoryStore } from "../store/memory-store.js";
 import { DatabaseManager } from "../store/db.js";
 import type { MemoryConfig } from "../types.js";
 import type { EnsureMemoryReady } from "../memory-initialization.js";
-import { applyRecentMessageLimit, collectMessageParts } from "./message-parts.js";
+import { applyRecentMessageLimit, collectMessageParts, entriesSinceReview, lastEntryId } from "./message-parts.js";
+import { fitReviewPromptInput, promptBytes } from "./review-prompt-budget.js";
 import { cleanChildStderr, execChildPrompt, resolveChildPiModel } from "./pi-child-process.js";
-import { REVIEW_COMPLETION_TIMEOUT_MS, runDirectMemoryCompletion, usesDirectTransport, type DirectReviewResult } from "./review-memory-ops.js";
+import { getReviewModelChain, REVIEW_COMPLETION_TIMEOUT_MS, runDirectMemoryCompletion, usesDirectTransport, type DirectReviewResult } from "./review-memory-ops.js";
 
 import { resolveProjectName, resolveProjectStore, type ProjectNameRef, type ProjectStoreRef } from "../project-context.js";
 export interface BackgroundReviewOptions {
@@ -45,6 +47,7 @@ export interface ReviewPromptInput {
   currentMemory: string;
   currentUser: string;
   currentProject: string | null;
+  currentFailures?: string;
 }
 
 export function buildSubprocessReviewPrompt(input: ReviewPromptInput): string {
@@ -65,6 +68,14 @@ export function buildSubprocessReviewPrompt(input: ReviewPromptInput): string {
       "",
       "--- Current Project Memory ---",
       input.currentProject || "(empty)",
+    );
+  }
+
+  if (input.currentFailures) {
+    reviewPrompt.push(
+      "",
+      "--- Current Failure Memories ---",
+      input.currentFailures,
     );
   }
 
@@ -94,6 +105,14 @@ export function buildDirectReviewUserPrompt(input: ReviewPromptInput): string {
     );
   }
 
+  if (input.currentFailures) {
+    sections.push(
+      "",
+      "--- Current Failure Memories ---",
+      input.currentFailures,
+    );
+  }
+
   sections.push(
     "",
     "--- Conversation to Review ---",
@@ -114,7 +133,7 @@ function shouldNotifySubprocess(stdout: string | undefined): boolean {
 
 function diagnosticDetail(value: unknown): string {
   const detail = value instanceof Error ? value.message : String(value ?? "").trim();
-  return detail.replace(/\s+/g, " ").slice(0, 300);
+  return detail.replace(/\s+/g, " ").slice(0, 800);
 }
 
 /** Shutdown wait only. Review still uses its own 120s timeout; 1s covers abort
@@ -145,14 +164,25 @@ async function runSubprocessReview(
   ctx: Pick<ExtensionContext, "cwd" | "model">,
   signal: AbortSignal,
 ): Promise<{ code: number; stdout?: string; stderr?: string }> {
-  return execChild(pi, prompt, config, {
-    cwd: ctx.cwd,
-    model: resolveChildPiModel(ctx.model),
-    // Session-scoped signal only. The turn signal belongs to the interactive
-    // agent run; forwarding it cancels unrelated review on a later user abort.
-    signal,
-    timeoutMs: REVIEW_COMPLETION_TIMEOUT_MS,
-  });
+  const chain = getReviewModelChain(config);
+  const attempts: (string | undefined)[] = chain.length > 0 ? chain : [undefined];
+  const failures: string[] = [];
+  let result: { code: number; stdout?: string; stderr?: string } | undefined;
+  for (const modelRef of attempts) {
+    if (result && signal.aborted) break;
+    result = await execChild(pi, prompt, modelRef ? { ...config, llmModelOverride: modelRef } : config, {
+      cwd: ctx.cwd,
+      model: resolveChildPiModel(ctx.model),
+      // Session-scoped signal only. The turn signal belongs to the interactive
+      // agent run; forwarding it cancels unrelated review on a later user abort.
+      signal,
+      timeoutMs: REVIEW_COMPLETION_TIMEOUT_MS,
+    });
+    if (result.code === 0) return result;
+    const detail = cleanChildStderr(result.stderr) || result.stdout?.trim() || `exit code ${result.code}`;
+    failures.push(modelRef ? `${modelRef}: ${detail}` : detail);
+  }
+  return { ...result!, stderr: failures.join(" | ") };
 }
 
 export function setupBackgroundReview(
@@ -173,6 +203,7 @@ export function setupBackgroundReview(
   let toolCallsSinceReview = 0;
   let userTurnCount = 0;
   let activeReview: Promise<void> | undefined;
+  let reviewedThroughId: string | undefined;
   const sessionAbort = new AbortController();
   let shutdownPromise: Promise<void> | undefined;
 
@@ -248,9 +279,11 @@ export function setupBackgroundReview(
       if (sessionCancelled()) return;
 
       let allParts: string[] = [];
+      let snapshotThroughId: string | undefined;
       try {
         const entries = ctx.sessionManager.getBranch();
-        allParts = collectMessageParts(entries);
+        snapshotThroughId = lastEntryId(entries);
+        allParts = collectMessageParts(entriesSinceReview(entries, reviewedThroughId));
       } catch {
         return;
       }
@@ -261,11 +294,21 @@ export function setupBackgroundReview(
       const parts = applyRecentMessageLimit(allParts, config.reviewRecentMessages);
       const activeProjectStore = resolveProjectStore(projectStore);
       const activeProjectName = resolveProjectName(projectName);
-      const promptInput: ReviewPromptInput = {
+      const routing = buildMemoryTargetRoutingGuidance(activeProjectStore !== null);
+      const systemPrompt = [DIRECT_REVIEW_SYSTEM_PROMPT, "", routing].join("\n");
+      const promptInput: ReviewPromptInput = fitReviewPromptInput(
         parts,
-        currentMemory: store.getMemoryEntries().join("\n§\n"),
-        currentUser: store.getUserEntries().join("\n§\n"),
-        currentProject: activeProjectStore ? activeProjectStore.getMemoryEntries().join("\n§\n") : null,
+        {
+          memory: store.getMemoryEntries(),
+          user: store.getUserEntries(),
+          project: activeProjectStore ? activeProjectStore.getMemoryEntries() : null,
+          failures: typeof store.getAllFailureEntries === "function" ? store.getAllFailureEntries() : [],
+        },
+        config.reviewPromptBudgetBytes ?? DEFAULT_REVIEW_PROMPT_BUDGET_BYTES,
+        Math.max(promptBytes(systemPrompt), promptBytes(COMBINED_REVIEW_PROMPT, routing)),
+      );
+      const markReviewed = () => {
+        reviewedThroughId = snapshotThroughId;
       };
       const subprocessPrompt = buildSubprocessReviewPrompt(promptInput);
       const directPrompt = buildDirectReviewUserPrompt(promptInput);
@@ -280,11 +323,7 @@ export function setupBackgroundReview(
             activeProjectStore,
             {
               userPrompt: directPrompt,
-              systemPrompt: [
-                DIRECT_REVIEW_SYSTEM_PROMPT,
-                "",
-                buildMemoryTargetRoutingGuidance(activeProjectStore !== null),
-              ].join("\n"),
+              systemPrompt,
               config,
               timeoutMs: REVIEW_COMPLETION_TIMEOUT_MS,
               signal: sessionAbort.signal,
@@ -296,6 +335,7 @@ export function setupBackgroundReview(
           if (sessionCancelled()) return;
 
           if (directResult.ok) {
+            markReviewed();
             notifyIfSaved(shouldNotifyDirect(directResult));
             return;
           }
@@ -335,6 +375,7 @@ export function setupBackgroundReview(
       if (sessionCancelled()) return;
 
       if (subprocessResult.code === 0) {
+        markReviewed();
         notifyIfSaved(shouldNotifySubprocess(subprocessResult.stdout));
       } else if (directFailure) {
         const subprocessDetail = cleanChildStderr(subprocessResult.stderr) || subprocessResult.stdout?.trim()
