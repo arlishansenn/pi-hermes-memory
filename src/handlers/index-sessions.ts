@@ -8,9 +8,23 @@ import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-c
 import { DatabaseManager } from '../store/db.js';
 import { indexAllSessions, getSessionStats, retentionCutoffMs } from '../store/session-indexer.js';
 import type { MemoryConfig } from '../types.js';
-import { AGENT_ROOT } from '../paths.js';
+import { AGENT_ROOT, normalizeConfiguredMemoryDir } from '../paths.js';
 
-const SESSIONS_DIR = process.env.PI_CODING_AGENT_SESSION_DIR || path.join(AGENT_ROOT, 'sessions');
+function resolveSessionsDir(): string {
+  return process.env.PI_CODING_AGENT_SESSION_DIR || path.join(AGENT_ROOT, 'sessions');
+}
+
+function resolveSessionIndexMemoryDir(config: MemoryConfig): string {
+  const defaultGlobalDir = path.join(AGENT_ROOT, 'pi-hermes-memory');
+  const configuredMemoryDir = typeof config.memoryDir === 'string'
+    ? normalizeConfiguredMemoryDir(config.memoryDir)
+    : undefined;
+  if (!configuredMemoryDir) return defaultGlobalDir;
+  const legacyGlobalDir = path.join(AGENT_ROOT, 'memory');
+  return path.resolve(configuredMemoryDir) === path.resolve(legacyGlobalDir)
+    ? defaultGlobalDir
+    : configuredMemoryDir;
+}
 
 export function registerIndexSessionsCommand(pi: ExtensionAPI, config: MemoryConfig): void {
   pi.registerCommand("memory-index-sessions", {
@@ -20,14 +34,15 @@ export function registerIndexSessionsCommand(pi: ExtensionAPI, config: MemoryCon
       ctx.ui.notify('🔍 Scanning session directories...', 'info');
 
       try {
+        const sessionsDir = resolveSessionsDir();
         // Count sessions first for progress display
         let totalFiles = 0;
         let projectDirs: string[] = [];
-        if (fs.existsSync(SESSIONS_DIR)) {
-          projectDirs = fs.readdirSync(SESSIONS_DIR)
-            .filter(d => fs.statSync(path.join(SESSIONS_DIR, d)).isDirectory());
+        if (fs.existsSync(sessionsDir)) {
+          projectDirs = fs.readdirSync(sessionsDir)
+            .filter(d => fs.statSync(path.join(sessionsDir, d)).isDirectory());
           for (const dir of projectDirs) {
-            const files = fs.readdirSync(path.join(SESSIONS_DIR, dir))
+            const files = fs.readdirSync(path.join(sessionsDir, dir))
               .filter(f => f.endsWith('.jsonl'));
             totalFiles += files.length;
           }
@@ -35,13 +50,14 @@ export function registerIndexSessionsCommand(pi: ExtensionAPI, config: MemoryCon
 
         ctx.ui.notify(`📁 Found ${totalFiles} session files across ${projectDirs.length} projects\n⏳ Indexing...`, 'info');
 
-        const memoryDir = path.join(AGENT_ROOT, 'pi-hermes-memory');
+        const memoryDir = resolveSessionIndexMemoryDir(config);
         const dbManager = new DatabaseManager(memoryDir);
+        dbManager.setQuickCheckOnOpen(config.quickCheckOnOpen ?? true);
 
         try {
           // Retention is honored here too: a manual reindex must not re-add the
           // expired sessions the auto pruning just deleted.
-          const result = indexAllSessions(dbManager, SESSIONS_DIR, undefined, retentionCutoffMs(config.sessionRetentionDays));
+          const result = indexAllSessions(dbManager, sessionsDir, undefined, retentionCutoffMs(config.sessionRetentionDays));
           const stats = getSessionStats(dbManager);
 
           let output = `\n✅ Session indexing complete!\n\n`;
